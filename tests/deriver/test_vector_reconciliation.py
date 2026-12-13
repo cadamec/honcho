@@ -1805,3 +1805,94 @@ class TestReconcilerKeysMessagesByTenant:
         first_ids = [row.id for row in rows if row.tenant_id == first]
         assert [positions[(first, emb_id)] for emb_id in first_ids] == [0, 1]
         assert not any(tenant_id == second for tenant_id, _ in positions)
+
+
+@pytest.mark.asyncio
+class TestMessageEmbeddingFailureIsolation:
+    """One unembeddable text must not take its batch down with it (#1270)."""
+
+    @staticmethod
+    def _embs(contents: list[str]) -> list[models.MessageEmbedding]:
+        return [
+            models.MessageEmbedding(
+                id=index,
+                tenant_id="default",
+                content=content,
+                message_id=f"msg-{index}",
+                workspace_name="ws",
+                session_name="s",
+                peer_name="p",
+                sync_state="pending",
+                sync_attempts=0,
+                embedding=None,
+            )
+            for index, content in enumerate(contents)
+        ]
+
+    @staticmethod
+    def _failed_updates(db: AsyncMock) -> list[dict[str, object]]:
+        return [
+            call.args[0].compile().params
+            for call in db.execute.call_args_list
+            if call.args[0].compile().params.get("sync_state") == "failed"
+        ]
+
+    async def test_oversized_text_fails_alone_and_immediately(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        embs = self._embs(["short-a", "oversized", "short-b"])
+        bumped: list[list[models.MessageEmbedding]] = []
+
+        async def embed(contents: list[str], **_kwargs: object) -> list[list[float]]:
+            if contents == ["oversized"]:
+                raise ValueError("input exceeds the model's context window")
+            return [[1.0] * 1536 for _ in contents]
+
+        async def record_bump(_db: object, rows: list[models.MessageEmbedding]) -> None:
+            bumped.append(rows)
+
+        monkeypatch.setattr(
+            "src.reconciler.sync_vectors._bump_message_embedding_sync_attempts",
+            record_bump,
+        )
+        db = AsyncMock()
+        with patch("src.reconciler.sync_vectors.embedding_client") as client:
+            client.simple_batch_embed = embed
+            synced, failed = await _sync_message_embeddings(db, embs, None)
+
+        # The two clean rows are embedded and synced; only the bad row fails.
+        assert (synced, failed) == (2, 1)
+        assert embs[0].embedding is not None
+        assert embs[2].embedding is not None
+        # A validation error is permanent: marked failed, not retried.
+        assert bumped == []
+        assert len(self._failed_updates(db)) == 1
+        assert [emb.id for emb in embs if emb.embedding is None] == [1]
+
+    async def test_transient_error_still_retries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        embs = self._embs(["short-a", "flaky", "short-b"])
+        bumped: list[list[models.MessageEmbedding]] = []
+
+        async def embed(contents: list[str], **_kwargs: object) -> list[list[float]]:
+            if contents == ["flaky"]:
+                raise RuntimeError("provider blip")
+            return [[1.0] * 1536 for _ in contents]
+
+        async def record_bump(_db: object, rows: list[models.MessageEmbedding]) -> None:
+            bumped.append(rows)
+
+        monkeypatch.setattr(
+            "src.reconciler.sync_vectors._bump_message_embedding_sync_attempts",
+            record_bump,
+        )
+        db = AsyncMock()
+        with patch("src.reconciler.sync_vectors.embedding_client") as client:
+            client.simple_batch_embed = embed
+            synced, failed = await _sync_message_embeddings(db, embs, None)
+
+        assert (synced, failed) == (2, 1)
+        # Unexpected errors stay retryable: bumped, never marked failed outright.
+        assert [[emb.id for emb in rows] for rows in bumped] == [[1]]
+        assert self._failed_updates(db) == []
