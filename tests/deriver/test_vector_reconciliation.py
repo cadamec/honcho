@@ -12,23 +12,27 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from nanoid import generate as generate_nanoid
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src import models
 from src.config import settings
 from src.db import tenant_context
+from src.embedding_client import EmbeddingTokenLimitError
 from src.exceptions import VectorNamespaceUnresolved
 from src.reconciler import sync_vectors
 from src.reconciler.sync_vectors import (
     MAX_SYNC_ATTEMPTS,
     ReconciliationMetrics,
+    _ClaimedEmbedding,  # pyright: ignore[reportPrivateUsage]
+    _embed_claimed,  # pyright: ignore[reportPrivateUsage]
     _get_documents_needing_sync,  # pyright: ignore[reportPrivateUsage]
     _get_message_embeddings_needing_sync,  # pyright: ignore[reportPrivateUsage]
+    _persist_message_embeddings,  # pyright: ignore[reportPrivateUsage]
+    _reclaim_still_owned_message_embeddings,  # pyright: ignore[reportPrivateUsage]
     _reconcile_documents_batch,  # pyright: ignore[reportPrivateUsage]
     _reconcile_message_embeddings_batch,  # pyright: ignore[reportPrivateUsage]
     _sync_documents,  # pyright: ignore[reportPrivateUsage]
-    _sync_message_embeddings,  # pyright: ignore[reportPrivateUsage]
     build_message_vector_record,
     compute_chunk_positions,
     run_vector_reconciliation_cycle,
@@ -741,12 +745,12 @@ class TestBackgroundPathPerTenantNamespaces:
         assert bad_emb.sync_attempts == 0
 
         store = _NamespaceRecordingVectorStore()
-        synced, failed = await _sync_message_embeddings(
-            db_session, [good_emb, bad_emb], store
-        )
+        metrics = ReconciliationMetrics()
+        worked = await _reconcile_message_embeddings_batch(store, metrics)
 
-        assert synced == 1
-        assert failed == 1
+        assert worked is True
+        assert metrics.message_embeddings_synced == 1
+        assert metrics.message_embeddings_failed == 1
 
         expected_namespace = (
             f"tenant-good-app.msg.{_hash_namespace_components(good_workspace.name)}"
@@ -757,6 +761,7 @@ class TestBackgroundPathPerTenantNamespaces:
             for r in store.upserts_by_namespace[expected_namespace]
         } == {good_emb.message_id}
 
+        db_session.expire_all()
         await db_session.refresh(bad_emb)
         assert bad_emb.sync_state == "pending"
         assert bad_emb.sync_attempts == 1
@@ -1129,14 +1134,15 @@ class TestMessageEmbeddings:
             db_session, workspace, peer
         )
 
-        synced, failed = await _sync_message_embeddings(
-            db_session, [pending_emb], mock_vector_store
-        )
+        metrics = ReconciliationMetrics()
+        worked = await _reconcile_message_embeddings_batch(mock_vector_store, metrics)
+
+        assert worked is True
+        assert metrics.message_embeddings_synced == 1
+        assert metrics.message_embeddings_failed == 0
 
         await db_session.refresh(pending_emb)
 
-        assert synced == 1
-        assert failed == 0
         assert pending_emb.sync_state == "synced"
         assert pending_emb.sync_attempts == 0
 
@@ -1165,14 +1171,15 @@ class TestMessageEmbeddings:
         upsert_mock: AsyncMock = cast(AsyncMock, mock_vector_store.upsert_many)
         upsert_mock.side_effect = Exception("boom")
 
-        synced, failed = await _sync_message_embeddings(
-            db_session, [pending_emb], mock_vector_store
-        )
+        metrics = ReconciliationMetrics()
+        worked = await _reconcile_message_embeddings_batch(mock_vector_store, metrics)
+
+        assert worked is True
+        assert metrics.message_embeddings_synced == 0
+        assert metrics.message_embeddings_failed == 1
 
         await db_session.refresh(pending_emb)
 
-        assert synced == 0
-        assert failed == 1
         assert pending_emb.sync_state in {"pending", "failed"}
         assert pending_emb.sync_attempts == 1
 
@@ -1191,7 +1198,7 @@ class TestMessageEmbeddings:
         metrics = ReconciliationMetrics()
         with (
             patch(
-                "src.reconciler.sync_vectors._sync_message_embeddings",
+                "src.reconciler.sync_vectors._embed_claimed",
                 side_effect=RuntimeError("unexpected"),
             ),
             pytest.raises(RuntimeError, match="unexpected"),
@@ -1199,9 +1206,9 @@ class TestMessageEmbeddings:
             await _reconcile_message_embeddings_batch(mock_vector_store, metrics)
 
         await db_session.refresh(pending_emb)
+        # No failure accounting: the row is still pending with zero attempts.
         assert pending_emb.sync_state == "pending"
         assert pending_emb.sync_attempts == 0
-        assert pending_emb.last_sync_at is None
 
     async def test_pgvector_only_mode_embeds_and_marks_synced(
         self,
@@ -1216,16 +1223,291 @@ class TestMessageEmbeddings:
 
         # external_vector_store=None == pgvector-only mode. The reconciler should
         # re-embed the pending row, write the vector to postgres, and mark synced.
-        synced, failed = await _sync_message_embeddings(db_session, [pending_emb], None)
+        metrics = ReconciliationMetrics()
+        worked = await _reconcile_message_embeddings_batch(None, metrics)
 
-        await db_session.commit()
+        assert worked is True
+        assert metrics.message_embeddings_synced == 1
+        assert metrics.message_embeddings_failed == 0
+
         await db_session.refresh(pending_emb)
 
-        assert synced == 1
-        assert failed == 0
         assert pending_emb.sync_state == "synced"
         assert pending_emb.sync_attempts == 0
         assert pending_emb.embedding is not None
+
+    async def test_pgvector_write_skipped_when_lease_reclaimed(
+        self,
+        db_session: AsyncSession,
+        sample_data: tuple[models.Workspace, models.Peer],
+    ) -> None:
+        """In pgvector-only mode, a worker whose lease was re-claimed (row still
+        pending, but stamped with a different last_sync_at) must not persist its
+        stale vector or reset the row's attempts."""
+        workspace, peer = sample_data
+        pending_emb = await self._create_pending_message_embedding(
+            db_session, workspace, peer
+        )
+        key = (pending_emb.tenant_id, pending_emb.id)
+
+        # During the embed, another worker re-claims the row: it stays pending
+        # but carries a different (newer) lease token.
+        async def embed_then_second_worker_reclaims(
+            claimed: list[_ClaimedEmbedding],
+            prefixes: dict[str, str | None],
+        ) -> tuple[dict[tuple[str, int], list[float]], set[tuple[str, int]]]:
+            del claimed, prefixes  # not inspected here
+            await db_session.execute(
+                update(models.MessageEmbedding)
+                .where(models.MessageEmbedding.tenant_id == pending_emb.tenant_id)
+                .where(models.MessageEmbedding.id == pending_emb.id)
+                .values(last_sync_at=func.now())
+            )
+            await db_session.commit()
+            return ({key: [0.5] * 1536}, set())
+
+        with patch(
+            "src.reconciler.sync_vectors._embed_claimed",
+            side_effect=embed_then_second_worker_reclaims,
+        ):
+            metrics = ReconciliationMetrics()
+            worked = await _reconcile_message_embeddings_batch(None, metrics)
+
+        assert worked is True
+        # Our write matched no row (lease token changed), so nothing synced.
+        assert metrics.message_embeddings_synced == 0
+
+        db_session.expire_all()
+        await db_session.refresh(pending_emb)
+        # The other worker's claim is untouched: still pending, not synced, no
+        # stale vector persisted by us.
+        assert pending_emb.sync_state == "pending"
+        assert pending_emb.embedding is None
+
+    async def test_oversized_input_marks_permanently_failed(
+        self,
+        db_session: AsyncSession,
+        sample_data: tuple[models.Workspace, models.Peer],
+    ) -> None:
+        """EmbeddingTokenLimitError (oversized input) is a permanent failure."""
+        workspace, peer = sample_data
+        pending_emb = await self._create_pending_message_embedding(
+            db_session, workspace, peer
+        )
+
+        with patch(
+            "src.reconciler.sync_vectors.embedding_client.simple_batch_embed",
+            side_effect=EmbeddingTokenLimitError("text too long"),
+        ):
+            metrics = ReconciliationMetrics()
+            worked = await _reconcile_message_embeddings_batch(None, metrics)
+
+        assert worked is True
+        assert metrics.message_embeddings_failed == 1
+
+        await db_session.refresh(pending_emb)
+        assert pending_emb.sync_state == "failed"
+        assert pending_emb.embedding is None
+
+    async def test_transient_value_error_stays_retryable(
+        self,
+        db_session: AsyncSession,
+        sample_data: tuple[models.Workspace, models.Peer],
+    ) -> None:
+        """A plain ValueError (provider response error) must not permanently
+        fail a message — the row stays pending and is retried."""
+        workspace, peer = sample_data
+        pending_emb = await self._create_pending_message_embedding(
+            db_session, workspace, peer
+        )
+
+        with patch(
+            "src.reconciler.sync_vectors.embedding_client.simple_batch_embed",
+            side_effect=ValueError("provider returned no embeddings"),
+        ):
+            metrics = ReconciliationMetrics()
+            worked = await _reconcile_message_embeddings_batch(None, metrics)
+
+        assert worked is True
+        assert metrics.message_embeddings_failed == 1
+
+        db_session.expire_all()
+        await db_session.refresh(pending_emb)
+        assert pending_emb.sync_state == "pending"  # NOT "failed"
+        assert pending_emb.sync_attempts == 1
+        assert pending_emb.embedding is None
+
+    async def test_late_failure_does_not_regress_synced_row(
+        self,
+        db_session: AsyncSession,
+        sample_data: tuple[models.Workspace, models.Peer],
+    ) -> None:
+        """A late failure write (retry bump) must not regress a row a second
+        worker already synced (the claim lease lapsed mid-embed)."""
+        workspace, peer = sample_data
+        pending_emb = await self._create_pending_message_embedding(
+            db_session, workspace, peer
+        )
+
+        # Simulate the race: embedding fails transiently (no fresh vectors, no
+        # permanent failures — exactly what the real _embed_claimed returns
+        # after a ValueError), AND a second worker syncs the row in the same
+        # window (claim lease lapsed). Our late retry-bump is fenced with
+        # sync_state == "pending", so it must no-op instead of dragging the row
+        # back to "pending".
+        async def embed_fails_and_second_worker_syncs(
+            claimed: list[_ClaimedEmbedding],
+            prefixes: dict[str, str | None],
+        ) -> tuple[dict[tuple[str, int], list[float]], set[tuple[str, int]]]:
+            del claimed, prefixes  # not inspected here
+            await db_session.execute(
+                update(models.MessageEmbedding)
+                .where(models.MessageEmbedding.tenant_id == pending_emb.tenant_id)
+                .where(models.MessageEmbedding.id == pending_emb.id)
+                .values(
+                    sync_state="synced",
+                    last_sync_at=func.now(),
+                    embedding=[1.0] * 1536,
+                )
+            )
+            await db_session.commit()
+            # Transient failure outcome: retryable, nothing permanent.
+            return ({}, set())
+
+        with patch(
+            "src.reconciler.sync_vectors._embed_claimed",
+            side_effect=embed_fails_and_second_worker_syncs,
+        ):
+            metrics = ReconciliationMetrics()
+            worked = await _reconcile_message_embeddings_batch(None, metrics)
+
+        assert worked is True
+
+        db_session.expire_all()
+        await db_session.refresh(pending_emb)
+        # The second worker's "synced" state must survive our late failure write.
+        assert pending_emb.sync_state == "synced"
+        assert pending_emb.sync_attempts == 0
+
+    async def test_reclaim_requires_lease_token_match(
+        self,
+        db_session: AsyncSession,
+        sample_data: tuple[models.Workspace, models.Peer],
+    ) -> None:
+        """The pre-upsert reclaim must re-lease only rows whose ``last_sync_at``
+        still equals the token this worker wrote at claim time.
+
+        Two ways a row stops being owned: (1) another worker completed it
+        (``sync_state`` leaves ``pending``), or (2) another worker re-claimed it
+        and stamped a *different* ``last_sync_at`` while it is still pending.
+        Both must be excluded.
+        """
+        workspace, peer = sample_data
+        still_owned = await self._create_pending_message_embedding(
+            db_session, workspace, peer
+        )
+        completed_by_other = await self._create_pending_message_embedding(
+            db_session, workspace, peer
+        )
+        reclaimed_by_other = await self._create_pending_message_embedding(
+            db_session, workspace, peer
+        )
+
+        our_token = datetime.datetime.now(datetime.UTC)
+        # Simulate our claim stamping all three with the same lease token.
+        for emb in (still_owned, completed_by_other, reclaimed_by_other):
+            await db_session.execute(
+                update(models.MessageEmbedding)
+                .where(models.MessageEmbedding.tenant_id == emb.tenant_id)
+                .where(models.MessageEmbedding.id == emb.id)
+                .values(last_sync_at=our_token)
+            )
+        await db_session.commit()
+
+        # Another worker completes one row (leaves pending) and re-claims a
+        # second (still pending, but stamps a different lease token).
+        other_token = our_token + datetime.timedelta(seconds=1)
+        await db_session.execute(
+            update(models.MessageEmbedding)
+            .where(models.MessageEmbedding.tenant_id == completed_by_other.tenant_id)
+            .where(models.MessageEmbedding.id == completed_by_other.id)
+            .values(sync_state="synced", last_sync_at=func.now())
+        )
+        await db_session.execute(
+            update(models.MessageEmbedding)
+            .where(models.MessageEmbedding.tenant_id == reclaimed_by_other.tenant_id)
+            .where(models.MessageEmbedding.id == reclaimed_by_other.id)
+            .values(last_sync_at=other_token)
+        )
+        await db_session.commit()
+
+        owned = await _reclaim_still_owned_message_embeddings(
+            db_session,
+            {
+                (still_owned.tenant_id, still_owned.id): our_token,
+                (completed_by_other.tenant_id, completed_by_other.id): our_token,
+                (reclaimed_by_other.tenant_id, reclaimed_by_other.id): our_token,
+            },
+        )
+        await db_session.commit()
+
+        assert owned == {(still_owned.tenant_id, still_owned.id)}
+
+        # The still-owned row's lease is re-stamped so no other worker can
+        # claim it for another SYNC_BACKOFF window.
+        await db_session.refresh(still_owned)
+        assert still_owned.sync_state == "pending"
+        assert still_owned.last_sync_at is not None
+
+    async def test_external_upsert_skipped_when_lease_lost(
+        self,
+        db_session: AsyncSession,
+        sample_data: tuple[models.Workspace, models.Peer],
+        mock_vector_store: VectorStore,
+    ) -> None:
+        """A late worker must not upsert a row another worker already synced."""
+        workspace, peer = sample_data
+        pending_emb = await self._create_pending_message_embedding(
+            db_session, workspace, peer
+        )
+        key = (pending_emb.tenant_id, pending_emb.id)
+
+        # Embedding succeeds, but during the embed another worker completes the
+        # row (lease lapsed). Our reclaim must then refuse to upsert it.
+        async def embed_then_second_worker_syncs(
+            claimed: list[_ClaimedEmbedding],
+            prefixes: dict[str, str | None],
+        ) -> tuple[dict[tuple[str, int], list[float]], set[tuple[str, int]]]:
+            del claimed, prefixes  # not inspected here
+            await db_session.execute(
+                update(models.MessageEmbedding)
+                .where(models.MessageEmbedding.tenant_id == pending_emb.tenant_id)
+                .where(models.MessageEmbedding.id == pending_emb.id)
+                .values(
+                    sync_state="synced",
+                    last_sync_at=func.now(),
+                    embedding=[1.0] * 1536,
+                )
+            )
+            await db_session.commit()
+            return ({key: [0.5] * 1536}, set())
+
+        upsert_mock: AsyncMock = cast(AsyncMock, mock_vector_store.upsert_many)
+
+        with patch(
+            "src.reconciler.sync_vectors._embed_claimed",
+            side_effect=embed_then_second_worker_syncs,
+        ):
+            metrics = ReconciliationMetrics()
+            worked = await _reconcile_message_embeddings_batch(
+                mock_vector_store, metrics
+            )
+
+        assert worked is True
+        # The row was already synced by the other worker; we must not count it.
+        assert metrics.message_embeddings_synced == 0
+        # And critically, we must not have overwritten its external vector.
+        upsert_mock.assert_not_awaited()
 
     async def test_all_chunks_of_a_message_claimed_together(
         self,
@@ -1401,9 +1683,9 @@ class TestReconcilerTracing:
                 self._fake_tracked_db(AsyncMock()),
             ),
             patch(
-                "src.reconciler.sync_vectors._get_message_embeddings_needing_sync",
+                "src.reconciler.sync_vectors._claim_and_lease_message_embeddings",
                 new_callable=AsyncMock,
-                return_value=[],
+                return_value=([], {}),
             ),
             patch("src.reconciler.sync_vectors.sentry_sdk.start_transaction") as txn,
         ):
@@ -1421,12 +1703,17 @@ class TestReconcilerTracing:
                 self._fake_tracked_db(AsyncMock()),
             ),
             patch(
-                "src.reconciler.sync_vectors._get_message_embeddings_needing_sync",
+                "src.reconciler.sync_vectors._claim_and_lease_message_embeddings",
                 new_callable=AsyncMock,
-                return_value=[MagicMock()],
+                return_value=([MagicMock()], {}),
             ),
             patch(
-                "src.reconciler.sync_vectors._sync_message_embeddings",
+                "src.reconciler.sync_vectors._embed_claimed",
+                new_callable=AsyncMock,
+                return_value=({}, set()),
+            ),
+            patch(
+                "src.reconciler.sync_vectors._persist_message_embeddings",
                 new_callable=AsyncMock,
                 return_value=(1, 0),
             ),
@@ -1648,18 +1935,17 @@ class TestReEmbedTenantAttribution:
         # datasets imported from dedicated instances); a map keyed by id alone hands
         # both rows whichever tenant's vector was written last.
         monkeypatch.setattr(settings, "MULTI_TENANT", True)
-        embs = [
-            models.MessageEmbedding(
+        claimed = [
+            _ClaimedEmbedding(
                 id=1,
                 tenant_id=tenant_id,
-                content=tenant_id,
                 message_id=f"msg-{tenant_id}",
+                content=tenant_id,
                 workspace_name="ws",
                 session_name="s",
                 peer_name="p",
-                sync_state="pending",
-                sync_attempts=0,
                 embedding=None,
+                lease_token=datetime.datetime.now(datetime.UTC),
             )
             for tenant_id in ("t-a", "t-b")
         ]
@@ -1667,10 +1953,20 @@ class TestReEmbedTenantAttribution:
         async def embed(contents: list[str], **_kwargs: object) -> list[list[float]]:
             return [[1.0 if c == "t-a" else 2.0] * 1536 for c in contents]
 
-        db = AsyncMock()
         with patch("src.reconciler.sync_vectors.embedding_client") as client:
             client.simple_batch_embed = embed
-            synced, _failed = await _sync_message_embeddings(db, embs, None)
+            freshly, _permanent = await _embed_claimed(claimed, {})
+
+        db = AsyncMock()
+
+        @asynccontextmanager
+        async def _fake_service_db(*_args: object, **_kwargs: object):
+            yield db
+
+        with patch("src.reconciler.sync_vectors.service_db", _fake_service_db):
+            synced, _failed = await _persist_message_embeddings(
+                claimed, freshly, set(), None, {}
+            )
 
         written = {
             params["tenant_id_1"]: params["embedding"][0]

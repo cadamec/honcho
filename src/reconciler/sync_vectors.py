@@ -5,6 +5,7 @@ This module provides a periodic reconciliation job that syncs documents and mess
 embeddings to the vector store on a rolling basis, healing any missed writes.
 """
 
+import asyncio
 import datetime
 import logging
 import time
@@ -15,6 +16,7 @@ from typing import Any, Protocol, TypeVar, cast
 
 import sentry_sdk
 from sqlalchemy import and_, delete, or_, select, tuple_, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import InstrumentedAttribute
 from sqlalchemy.sql import ColumnElement
@@ -25,7 +27,7 @@ from src.config import settings
 from src.crud.tenant import live_tenant_clause
 from src.db import tenant_context
 from src.dependencies import service_db
-from src.embedding_client import embedding_client
+from src.embedding_client import EmbeddingTokenLimitError, embedding_client
 from src.exceptions import VectorNamespaceUnresolved, VectorStoreError
 from src.telemetry.events import EmbeddingCallPurpose
 from src.utils.types import embedding_call_purpose
@@ -241,12 +243,39 @@ async def _bump_document_sync_attempts(
 
 async def _bump_message_embedding_sync_attempts(
     db: AsyncSession,
-    embeddings: list[models.MessageEmbedding],
+    embedding_keys: list[tuple[str, int]],
 ) -> None:
-    if not embeddings:
+    """Increment ``sync_attempts`` for the given rows, marking them ``failed``
+    once the retry cap is reached.
+
+    Key-based (not ORM-object-based) so the persist phase can run in a fresh
+    transaction after the claim session has been closed. Re-reads each row's
+    current ``sync_attempts`` under ``FOR UPDATE`` rather than trusting a
+    snapshot, since a concurrent writer may have touched the row since the
+    claim. Keys are ``(tenant_id, id)`` — the primary key — because this batch
+    spans tenants and an id alone is unique only within one.
+    """
+    if not embedding_keys:
         return
 
-    for emb in embeddings:
+    rows = (
+        (
+            await db.execute(
+                select(models.MessageEmbedding)
+                .where(
+                    tuple_(
+                        models.MessageEmbedding.tenant_id,
+                        models.MessageEmbedding.id,
+                    ).in_(embedding_keys),
+                    models.MessageEmbedding.sync_state == "pending",
+                )
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for emb in rows:
         new_attempts = emb.sync_attempts + 1
         new_state = "failed" if new_attempts >= MAX_SYNC_ATTEMPTS else "pending"
 
@@ -260,6 +289,69 @@ async def _bump_message_embedding_sync_attempts(
                 last_sync_at=func.now(),
             )
         )
+
+
+async def _reclaim_still_owned_message_embeddings(
+    db: AsyncSession,
+    leases: dict[tuple[str, int], datetime.datetime],
+) -> set[tuple[str, int]]:
+    """Re-verify ownership and re-lease rows immediately before an external
+    upsert, returning the subset still owned.
+
+    The claim lease is soft: a row becomes re-claimable once ``last_sync_at``
+    passes ``SYNC_BACKOFF``. The embed phase can outrun that window, so by the
+    time this worker reaches the external upsert another worker may have
+    claimed and completed the same row. An unfenced upsert would then overwrite
+    the newer worker's external vector with this worker's (possibly stale)
+    result, leaving the external index inconsistent with the completed DB row.
+
+    Ownership is proven by a lease token, not by ``pending`` + unlocked: each
+    claim stamps a unique ``last_sync_at`` (stored in ``_ClaimedEmbedding``),
+    and a row is still owned only if its ``last_sync_at`` still equals the
+    token this worker wrote. ``FOR UPDATE SKIP LOCKED`` keeps the read
+    race-free, and re-stamping the same token extends the lease so no other
+    worker can claim the row for another ``SYNC_BACKOFF`` window. A row
+    another worker re-claimed carries a different ``last_sync_at`` and is
+    excluded, so this worker neither overwrites it nor counts it as synced.
+
+    Keys are ``(tenant_id, id)``: the reconciler spans tenants and the PK is
+    composite, so an id alone is unique only within one tenant.
+    """
+    if not leases:
+        return set()
+
+    rows = (
+        await db.execute(
+            select(
+                models.MessageEmbedding.tenant_id,
+                models.MessageEmbedding.id,
+                models.MessageEmbedding.last_sync_at,
+            )
+            .where(
+                tuple_(
+                    models.MessageEmbedding.tenant_id, models.MessageEmbedding.id
+                ).in_(list(leases)),
+                models.MessageEmbedding.sync_state == "pending",
+            )
+            .with_for_update(skip_locked=True)
+        )
+    ).all()
+    owned = {
+        (tenant_id, emb_id)
+        for tenant_id, emb_id, last_sync_at in rows
+        if last_sync_at == leases[(tenant_id, emb_id)]
+    }
+    if owned:
+        await db.execute(
+            update(models.MessageEmbedding)
+            .where(
+                tuple_(
+                    models.MessageEmbedding.tenant_id, models.MessageEmbedding.id
+                ).in_(list(owned))
+            )
+            .values(last_sync_at=func.now())
+        )
+    return owned
 
 
 async def compute_chunk_positions(
@@ -563,28 +655,204 @@ async def _sync_documents(
     return synced_count, failed_count
 
 
-async def _sync_message_embeddings(
+@dataclass
+class _ClaimedEmbedding:
+    """Plain snapshot of a claimed ``MessageEmbedding`` row.
+
+    Captured before the claim transaction commits — after commit the ORM object
+    is detached, and the embed + persist phases must not lazy-load against a
+    closed session, so they work off this snapshot instead. ``id`` is paired
+    with ``tenant_id`` everywhere below: the PK is composite and the batch
+    spans tenants, so an id alone is unique only within one.
+    """
+
+    id: int
+    tenant_id: str
+    message_id: str
+    content: str
+    workspace_name: str
+    session_name: str | None
+    peer_name: str | None
+    embedding: Any | None  # pre-existing stored vector, if the row already had one
+    lease_token: datetime.datetime  # the ``last_sync_at`` this worker wrote at claim
+
+
+async def _claim_and_lease_message_embeddings(
     db: AsyncSession,
-    embeddings: list[models.MessageEmbedding],
     external_vector_store: VectorStore | None,
+) -> tuple[list[_ClaimedEmbedding], dict[str, str | None]]:
+    """Phase 1 (short txn): claim pending rows (``FOR UPDATE SKIP LOCKED`` via
+    ``_get_message_embeddings_needing_sync``), lease them by stamping
+    ``last_sync_at`` so a concurrent reconciler skips them, and snapshot their
+    data into plain dataclasses.
+
+    The caller commits immediately after this returns, releasing both the row
+    locks and the pooled connection before any embedding network call.
+
+    Also resolves each claimed tenant's vector namespace prefix while the
+    session is open. In external-only mode a tenant with no resolvable
+    namespace has nowhere to put its rows, so the embed phase skips them rather
+    than billing embeddings that would be thrown away; the persist phase defers
+    them with the usual attempt bump.
+    """
+    rows = await _get_message_embeddings_needing_sync(db)
+    if not rows:
+        return [], {}
+
+    prefixes = (
+        await _resolve_prefixes(db, (row.tenant_id for row in rows), "embeddings")
+        if external_vector_store is not None
+        else {}
+    )
+
+    # A per-claim lease token: the exact ``last_sync_at`` this worker stamps on
+    # the claimed rows. The reclaim fence later requires ``last_sync_at`` to
+    # still equal this token, so a worker whose lease lapsed and was re-claimed
+    # by someone else cannot mistake the row for still-owned.
+    lease_token = datetime.datetime.now(datetime.UTC)
+
+    claimed = [
+        _ClaimedEmbedding(
+            id=row.id,
+            tenant_id=row.tenant_id,
+            message_id=row.message_id,
+            content=row.content,
+            workspace_name=row.workspace_name,
+            session_name=row.session_name,
+            peer_name=row.peer_name,
+            embedding=row.embedding,
+            lease_token=lease_token,
+        )
+        for row in rows
+    ]
+    await db.execute(
+        update(models.MessageEmbedding)
+        .where(
+            tuple_(
+                models.MessageEmbedding.tenant_id,
+                models.MessageEmbedding.id,
+            ).in_([(c.tenant_id, c.id) for c in claimed])
+        )
+        .values(last_sync_at=lease_token)
+    )
+    return claimed, prefixes
+
+
+async def _embed_claimed(
+    claimed: list[_ClaimedEmbedding],
+    prefixes: dict[str, str | None],
+) -> tuple[dict[tuple[str, int], list[float]], set[tuple[str, int]]]:
+    """Phase 2 (no DB session): embed each claimed chunk that is missing a
+    vector. Returns ``(freshly_embedded, permanently_failed)``, both keyed by
+    ``(tenant_id, id)``.
+
+    Embedding is per-text so a single oversized text (rejected by the
+    provider) can't poison the whole batch. The chunking tokenizer can
+    undercount a provider's real token count (e.g. tiktoken o200k vs
+    nomic-embed-text), so oversized texts can still slip through the chunk cap
+    and get rejected by the provider. Isolating per-text keeps the rest of the
+    batch embeddable and lets genuinely-oversized rows fail on their own.
+
+    Only ``EmbeddingTokenLimitError`` (oversized input) is treated as a
+    permanent failure. Every other ``ValueError`` — count/dimension mismatch,
+    "no embedding returned" — is a transient provider response error and stays
+    retryable, so a flaky response can't permanently fail a message.
+    """
+    freshly_embedded: dict[tuple[str, int], list[float]] = {}
+    permanently_failed: set[tuple[str, int]] = set()
+
+    # True when using pgvector OR during migration (dual-write to both stores)
+    store_in_postgres = (
+        settings.VECTOR_STORE.TYPE == "pgvector" or not settings.VECTOR_STORE.MIGRATED
+    )
+    # External-only: skip rows whose tenant has no namespace (they have nowhere
+    # to go, and the persist phase defers them). pgvector mode always has a
+    # destination, so every missing vector is embedded.
+    embs_needing_embed = [
+        c
+        for c in claimed
+        if c.embedding is None
+        and (store_in_postgres or prefixes.get(c.tenant_id) is not None)
+    ]
+    if not embs_needing_embed:
+        return freshly_embedded, permanently_failed
+
+    # Embed each text individually so a single oversized text can't poison the
+    # batch, but run them concurrently (bounded) so a large batch of sequential
+    # provider round trips doesn't burn the reconciliation time budget and let
+    # early-claimed row leases expire before persist.
+    sem = asyncio.Semaphore(8)
+
+    async def _embed_one(c: _ClaimedEmbedding) -> None:
+        key = (c.tenant_id, c.id)
+        async with sem:
+            try:
+                new_emb = await embedding_client.simple_batch_embed([c.content])
+                freshly_embedded[key] = new_emb[0]
+            except EmbeddingTokenLimitError as e:
+                # Oversized input is a permanent validation failure — the same
+                # text will never embed. Mark failed immediately instead of
+                # burning MAX_SYNC_ATTEMPTS retries on it.
+                logger.warning(
+                    "Message %s chunk %s oversized for embedding provider: %s",
+                    c.message_id,
+                    c.id,
+                    e,
+                )
+                permanently_failed.add(key)
+            except ValueError as e:
+                # Transient provider response errors (count/dimension mismatch,
+                # no embedding returned) — retryable, keep the row pending.
+                logger.warning(
+                    "Transient embedding error for message %s chunk %s; will retry: %s",
+                    c.message_id,
+                    c.id,
+                    e,
+                )
+            except Exception:
+                logger.exception(
+                    "Unexpected error embedding message %s chunk %s; will retry",
+                    c.message_id,
+                    c.id,
+                )
+
+    # One call per tenant, bound to that tenant so the telemetry it emits is
+    # attributed (an embedding call is billable to exactly one tenant).
+    for tenant_id, group in _tenant_groups(embs_needing_embed):
+        workspaces = {c.workspace_name for c in group}
+        with (
+            _bound_tenant(tenant_id),
+            embedding_call_purpose(
+                EmbeddingCallPurpose.MESSAGE_CREATE.value,
+                workspace_name=workspaces.pop() if len(workspaces) == 1 else None,
+                parent_category="reconciliation",
+            ),
+        ):
+            await asyncio.gather(*(_embed_one(c) for c in group))
+    return freshly_embedded, permanently_failed
+
+
+async def _persist_message_embeddings(
+    claimed: list[_ClaimedEmbedding],
+    freshly_embedded: dict[tuple[str, int], list[float]],
+    permanently_failed: set[tuple[str, int]],
+    external_vector_store: VectorStore | None,
+    prefixes: dict[str, str | None],
 ) -> tuple[int, int]:
+    """Phase 3 (short txns): persist embedding results.
+
+    Never holds a DB session across a network call. Failure accounting (bump
+    attempts / mark permanently failed) and success marking each run in their
+    own short transactions; external-store upserts run with no session open.
+    Every session is a ``service_db`` (this batch spans tenants) and every
+    predicate carries ``tenant_id`` — the PK is composite, so an id-only
+    predicate can't seek it and reads every partition's index.
+
+    Every write is fenced with a ``sync_state == "pending"`` predicate: the
+    claim lease can lapse (or another writer can claim the row) while embedding
+    or upserting, and a late write from this worker must not regress a row
+    that has already left ``pending``.
     """
-    Sync a batch of pending message embeddings.
-
-    When `external_vector_store` is provided, handles three cases per embedding:
-    1. Embedding exists in postgres → use it for external upsert
-    2. Embedding missing + need postgres storage → re-embed, write to both stores
-    3. Embedding missing + external-only mode → re-embed, write to external only
-
-    When `external_vector_store` is None (pgvector-only mode), re-embeds any
-    pending row missing a vector, writes the vector to postgres, and marks
-    sync_state='synced'. No external upsert is performed.
-
-    Returns (synced_count, failed_count).
-    """
-    if not embeddings:
-        return 0, 0
-
     synced_count = 0
     failed_count = 0
 
@@ -593,190 +861,196 @@ async def _sync_message_embeddings(
         settings.VECTOR_STORE.TYPE == "pgvector" or not settings.VECTOR_STORE.MIGRATED
     )
 
-    prefixes = (
-        await _resolve_prefixes(db, (emb.tenant_id for emb in embeddings), "embeddings")
-        if external_vector_store is not None
-        else {}
-    )
-
-    # Step 1: Re-embed message embeddings missing vectors in postgres (cases 2 & 3).
-    # External-only, skip rows whose tenant has no namespace (step 3 defers them).
-    embs_needing_embed: list[models.MessageEmbedding] = [
-        emb
-        for emb in embeddings
-        if emb.embedding is None
-        and (store_in_postgres or prefixes.get(emb.tenant_id) is not None)
+    # Rows that never got a vector: permanent validation failures vs retryable.
+    failed_keys = [
+        (c.tenant_id, c.id)
+        for c in claimed
+        if c.embedding is None and (c.tenant_id, c.id) not in freshly_embedded
     ]
-    # ai: keyed by (tenant_id, id) for the same reason as the document path
-    freshly_embedded: dict[tuple[str, int], list[float]] = {}
+    permanent = [k for k in failed_keys if k in permanently_failed]
+    retryable = [k for k in failed_keys if k not in permanently_failed]
 
-    for tenant_id, group in _tenant_groups(embs_needing_embed):
-        try:
-            contents = [emb.content for emb in group]
-            # MESSAGE_CREATE (not VECTOR_SYNC): these rows come from create_messages
-            # as pending chunks; document re-embeds stay on VECTOR_SYNC below.
-            workspaces = {emb.workspace_name for emb in group}
-            with (
-                _bound_tenant(tenant_id),
-                embedding_call_purpose(
-                    EmbeddingCallPurpose.MESSAGE_CREATE.value,
-                    workspace_name=workspaces.pop() if len(workspaces) == 1 else None,
-                    parent_category="reconciliation",
-                ),
-            ):
-                new_embeddings = await embedding_client.simple_batch_embed(contents)
-
-            if len(new_embeddings) != len(group):
-                logger.warning(
-                    "Re-embedded %s/%s message embeddings; remaining will be retried",
-                    len(new_embeddings),
-                    len(group),
+    if permanent or retryable:
+        async with service_db("reconciliation_embs_fail") as db:
+            if permanent:
+                await db.execute(
+                    update(models.MessageEmbedding)
+                    .where(
+                        tuple_(
+                            models.MessageEmbedding.tenant_id,
+                            models.MessageEmbedding.id,
+                        ).in_(permanent),
+                        models.MessageEmbedding.sync_state == "pending",
+                    )
+                    .values(sync_state="failed", last_sync_at=func.now())
                 )
+            if retryable:
+                await _bump_message_embedding_sync_attempts(db, retryable)
+            await db.commit()
+        failed_count += len(permanent) + len(retryable)
 
-            for emb, new_emb in zip(group, new_embeddings, strict=False):
-                freshly_embedded[(emb.tenant_id, emb.id)] = new_emb
-                if store_in_postgres:
-                    emb.embedding = new_emb
-        except Exception:
-            logger.exception("Failed to re-embed %s message embeddings", len(group))
+    # Vector per claimed row that now has one (pre-existing or freshly embedded).
+    vector_by_key: dict[tuple[str, int], list[float]] = {}
+    for c in claimed:
+        key = (c.tenant_id, c.id)
+        if c.embedding is not None:
+            vector_by_key[key] = cast(list[float], c.embedding)
+        elif key in freshly_embedded:
+            vector_by_key[key] = freshly_embedded[key]
 
-    # Mark embeddings that failed to get a vector
-    failed_to_embed: list[models.MessageEmbedding] = [
-        emb
-        for emb in embs_needing_embed
-        if (emb.tenant_id, emb.id) not in freshly_embedded
-    ]
-    if failed_to_embed:
-        await _bump_message_embedding_sync_attempts(db, failed_to_embed)
-        failed_count += len(failed_to_embed)
-
-    # pgvector-only mode: no external store to upsert to. Any row that now
-    # has an embedding (either pre-existing or freshly embedded) is fully
-    # synced. Write embeddings via per-row UPDATE so the vector is persisted
-    # alongside sync_state in a single statement (session has autoflush=False,
-    # so the ORM mutation above isn't enough on its own).
-    if external_vector_store is None:
-        embs_done: list[models.MessageEmbedding] = []
-        for emb in embeddings:
-            new_emb = freshly_embedded.get((emb.tenant_id, emb.id))
-            existing = emb.embedding
-            if new_emb is None and existing is None:
-                continue
-            await db.execute(
-                update(models.MessageEmbedding)
-                .where(models.MessageEmbedding.tenant_id == emb.tenant_id)
-                .where(models.MessageEmbedding.id == emb.id)
-                .values(
-                    sync_state="synced",
-                    last_sync_at=func.now(),
-                    sync_attempts=0,
-                    **({"embedding": new_emb} if new_emb is not None else {}),
-                )
-            )
-            embs_done.append(emb)
-        synced_count += len(embs_done)
+    if not vector_by_key:
         return synced_count, failed_count
 
-    # Step 2: Compute chunk positions for vector IDs
-    # Messages can be split into multiple chunks; we need {message_id}_{chunk_position}
-    #
-    # TODO: chunk_position is computed from MessageEmbedding row ordering by ID, which is
-    # fragile. If rows are deleted and re-created (e.g., during re-embedding), IDs change
-    # and positions shift, potentially causing vector ID mismatches with the external store.
-    # This doesn't break search (metadata.message_id is used, not vector ID), but can leave
-    # stale vectors. Consider either:
-    # 1. Persisting chunk_position in the MessageEmbedding table
-    # 2. Removing MessageEmbedding table entirely if it becomes unnecessary
-    # See: https://github.com/plastic-labs/honcho/issues/XXX
-    message_keys = sorted({(emb.tenant_id, emb.message_id) for emb in embeddings})
-    chunk_position = await compute_chunk_positions(db, message_keys)
-
-    # Step 3: Build vector records and upsert to external store (all cases).
-    # A row that already failed to embed was bumped above; don't bump it twice.
-    already_bumped = {(emb.tenant_id, emb.id) for emb in failed_to_embed}
-    by_namespace: dict[str, list[models.MessageEmbedding]] = {}
-    unresolved: list[models.MessageEmbedding] = []
-    for emb in embeddings:
-        prefix = prefixes[emb.tenant_id]
-        if prefix is None:
-            if (emb.tenant_id, emb.id) not in already_bumped:
-                unresolved.append(emb)
-            continue
-        ns = await external_vector_store.get_vector_namespace(
-            "message",
-            emb.workspace_name,
-            prefix=prefix,
-        )
-        by_namespace.setdefault(ns, []).append(emb)
-
-    if unresolved:
-        await _bump_message_embedding_sync_attempts(db, unresolved)
-        failed_count += len(unresolved)
-
-    for namespace, embs in by_namespace.items():
-        embs_to_sync: list[models.MessageEmbedding] = []
-        vector_records: list[VectorRecord] = []
-
-        for emb in embs:
-            # Case 1: use existing embedding, Cases 2&3: use freshly embedded
-            existing = emb.embedding
-            embedding = (
-                existing
-                if existing is not None
-                else freshly_embedded.get((emb.tenant_id, emb.id))
-            )
-            if embedding is None:
-                continue
-
-            vector_records.append(
-                build_message_vector_record(
-                    message_id=emb.message_id,
-                    chunk_position=chunk_position[(emb.tenant_id, emb.id)],
-                    session_name=emb.session_name,
-                    peer_name=emb.peer_name,
-                    embedding=embedding,
-                )
-            )
-            embs_to_sync.append(emb)
-
-        if not vector_records:
-            continue
-
-        try:
-            await external_vector_store.upsert_many(namespace, vector_records)
-            # Per-row UPDATEs so freshly-embedded rows persist the vector
-            # alongside sync_state. Session has autoflush=False so the ORM
-            # mutation above isn't sufficient on its own.
-            for emb in embs_to_sync:
-                new_emb = freshly_embedded.get((emb.tenant_id, emb.id))
-                values: dict[str, Any] = {
+    if external_vector_store is None:
+        # pgvector-only mode: write vectors + mark synced in one short txn.
+        async with service_db("reconciliation_embs_persist") as db:
+            for c in claimed:
+                key = (c.tenant_id, c.id)
+                if key not in vector_by_key:
+                    continue
+                sync_values: dict[str, Any] = {
                     "sync_state": "synced",
                     "last_sync_at": func.now(),
                     "sync_attempts": 0,
                 }
-                if new_emb is not None and store_in_postgres:
-                    values["embedding"] = new_emb
-                await db.execute(
-                    update(models.MessageEmbedding)
-                    .where(models.MessageEmbedding.tenant_id == emb.tenant_id)
-                    .where(models.MessageEmbedding.id == emb.id)
-                    .values(**values)
+                if key in freshly_embedded:
+                    sync_values["embedding"] = freshly_embedded[key]
+                result = cast(
+                    CursorResult[Any],
+                    await db.execute(
+                        update(models.MessageEmbedding)
+                        .where(models.MessageEmbedding.tenant_id == c.tenant_id)
+                        .where(models.MessageEmbedding.id == c.id)
+                        .where(models.MessageEmbedding.sync_state == "pending")
+                        .where(models.MessageEmbedding.last_sync_at == c.lease_token)
+                        .values(**sync_values)
+                    ),
                 )
-            synced_count += len(embs_to_sync)
+                # Count only rows actually persisted: a row another worker
+                # moved out of "pending" matched no row and must not count.
+                if result.rowcount:
+                    synced_count += 1
+            await db.commit()
+        return synced_count, failed_count
+
+    # External-store mode: positions in one short txn, upserts with no session,
+    # then mark synced / bump attempts in short txns.
+    message_keys = sorted({(c.tenant_id, c.message_id) for c in claimed})
+    async with service_db("reconciliation_embs_positions") as db:
+        chunk_position = await compute_chunk_positions(db, message_keys)
+
+    # Re-verify ownership and re-lease right before writing to the external
+    # store. The embed phase runs with no session and can outrun the soft lease
+    # (SYNC_BACKOFF), so another worker may have claimed and completed some of
+    # these rows in the meantime. Only rows we still hold may be upserted, so a
+    # late worker can't overwrite a newer worker's external vector.
+    leases: dict[tuple[str, int], datetime.datetime] = {
+        (c.tenant_id, c.id): c.lease_token
+        for c in claimed
+        if (c.tenant_id, c.id) in vector_by_key
+    }
+    async with service_db("reconciliation_embs_reclaim") as db:
+        owned_keys = await _reclaim_still_owned_message_embeddings(db, leases)
+        await db.commit()
+    if not owned_keys:
+        return synced_count, failed_count
+
+    already_bumped = set(failed_keys)
+    by_namespace: dict[str, list[_ClaimedEmbedding]] = {}
+    unresolved: list[tuple[str, int]] = []
+    for c in claimed:
+        key = (c.tenant_id, c.id)
+        if key not in owned_keys:
+            continue
+        prefix = prefixes.get(c.tenant_id)
+        if prefix is None:
+            # No namespace for this tenant: defer with the usual attempt bump,
+            # unless it was already accounted for in the failure pass above.
+            if key not in already_bumped:
+                unresolved.append(key)
+            continue
+        ns = await external_vector_store.get_vector_namespace(
+            "message",
+            c.workspace_name,
+            prefix=prefix,
+        )
+        by_namespace.setdefault(ns, []).append(c)
+
+    if unresolved:
+        async with service_db("reconciliation_embs_unresolved") as db:
+            await _bump_message_embedding_sync_attempts(db, unresolved)
+            await db.commit()
+        failed_count += len(unresolved)
+
+    synced_keys: list[tuple[str, int]] = []
+    for namespace, chunks in by_namespace.items():
+        records: list[VectorRecord] = []
+        ns_synced: list[tuple[str, int]] = []
+        for c in chunks:
+            key = (c.tenant_id, c.id)
+            pos = chunk_position.get(key)
+            if pos is None:
+                continue
+            records.append(
+                build_message_vector_record(
+                    message_id=c.message_id,
+                    chunk_position=pos,
+                    session_name=c.session_name,
+                    peer_name=c.peer_name,
+                    embedding=vector_by_key[key],
+                )
+            )
+            ns_synced.append(key)
+
+        if not records:
+            continue
+
+        try:
+            await external_vector_store.upsert_many(namespace, records)
         except VectorStoreError:
             logger.warning(
                 "Vector store unavailable while syncing message embeddings to namespace %s",
                 namespace,
             )
-            await _bump_message_embedding_sync_attempts(db, embs_to_sync)
-            failed_count += len(embs_to_sync)
+            async with service_db("reconciliation_embs_retry") as db:
+                await _bump_message_embedding_sync_attempts(db, ns_synced)
+                await db.commit()
+            failed_count += len(ns_synced)
+            continue
         except Exception:
             logger.exception(
                 "Unexpected error syncing message embeddings to namespace %s",
                 namespace,
             )
-            await _bump_message_embedding_sync_attempts(db, embs_to_sync)
-            failed_count += len(embs_to_sync)
+            async with service_db("reconciliation_embs_retry") as db:
+                await _bump_message_embedding_sync_attempts(db, ns_synced)
+                await db.commit()
+            failed_count += len(ns_synced)
+            continue
+
+        synced_keys.extend(ns_synced)
+
+    if synced_keys:
+        async with service_db("reconciliation_embs_synced") as db:
+            for c in claimed:
+                if (c.tenant_id, c.id) not in synced_keys:
+                    continue
+                values: dict[str, Any] = {
+                    "sync_state": "synced",
+                    "last_sync_at": func.now(),
+                    "sync_attempts": 0,
+                }
+                if store_in_postgres and (c.tenant_id, c.id) in freshly_embedded:
+                    values["embedding"] = freshly_embedded[(c.tenant_id, c.id)]
+                await db.execute(
+                    update(models.MessageEmbedding)
+                    .where(models.MessageEmbedding.tenant_id == c.tenant_id)
+                    .where(models.MessageEmbedding.id == c.id)
+                    .where(models.MessageEmbedding.sync_state == "pending")
+                    .values(**values)
+                )
+            await db.commit()
+        synced_count += len(synced_keys)
 
     return synced_count, failed_count
 
@@ -849,23 +1123,36 @@ async def _reconcile_message_embeddings_batch(
     """
     Reconcile a single batch of message embeddings.
 
+    Three phases mirror the immediate-embed path and never hold a DB session
+    across a network call: claim+lease+snapshot in one short transaction
+    (releasing the row locks), embed with no session open, then persist in
+    short transactions. Failure accounting is the reconciler's own (retry bump
+    vs permanent-fail), unlike the best-effort immediate path.
+
     Returns True if work was done, False otherwise.
     """
     async with service_db("reconciliation_embs") as db:
-        embs = await _get_message_embeddings_needing_sync(db)
-        if not embs:
+        claimed, prefixes = await _claim_and_lease_message_embeddings(
+            db, external_vector_store
+        )
+        if not claimed:
             return False
+        await db.commit()
 
-        with sentry_sdk.start_transaction(
-            name="reconcile_message_embeddings_batch", op="reconciler"
-        ):
-            synced, failed = await _sync_message_embeddings(
-                db, embs, external_vector_store
-            )
-            metrics.message_embeddings_synced += synced
-            metrics.message_embeddings_failed += failed
-            await db.commit()
-        return True
+    with sentry_sdk.start_transaction(
+        name="reconcile_message_embeddings_batch", op="reconciler"
+    ):
+        freshly_embedded, permanently_failed = await _embed_claimed(claimed, prefixes)
+        synced, failed = await _persist_message_embeddings(
+            claimed,
+            freshly_embedded,
+            permanently_failed,
+            external_vector_store,
+            prefixes,
+        )
+        metrics.message_embeddings_synced += synced
+        metrics.message_embeddings_failed += failed
+    return True
 
 
 async def _cleanup_documents_batch(
